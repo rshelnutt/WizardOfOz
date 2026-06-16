@@ -1,0 +1,5 @@
+# Per-user window position, created on first run
+data/settings.xml
+
+# Runtime logs (debug mode), if ever re-enabled
+data/*.log
