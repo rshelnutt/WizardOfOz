@@ -85,8 +85,8 @@ local STATUE_ID    = 0x010971E1
 local STATUE_INDEX = 0x01E1
 local DICT = {'Buxu', 'Deggi', 'Duzu', 'Gadu', 'Haqa', 'Mjuu', 'Mong', 'Ouzi', 'Puqu', 'Xicu'}
 
-local FIRST_PASTE   = 0.75    -- first word: wait before paste
-local NEXT_PASTE    = 0.75    -- later words: wait before paste (bump up if a paste/enter ever drops)
+local BOX_OPEN      = 2.0     -- the ONE timer: "All right" -> first box (client-side, no packet)
+local NEXT_PASTE    = 0.75    -- settle after the 0x05C verdict re-opens the box for the next word
 local PASTE_ENTER   = 0.25    -- after paste, before Enter: let the text land
 local DELAY_BETWEEN = 0.8     -- between sessions (after a wrong word closes the menu)
 local TIMEOUT       = 3.0     -- wait for a verdict packet
@@ -257,8 +257,8 @@ local function open_menu()
     if not wait_flag(function() return menu_open end, TIMEOUT) then return false end
     coroutine.sleep(0.3)
     windower.send_command('setkey enter down; wait 0.05; setkey enter up')   -- "All right" (REQUIRED)
-    nap(0.5)                 -- let "All right" actually open the password box before any paste
-    session_fresh = true     -- next submit is the first of this session
+    nap(BOX_OPEN)            -- the one unavoidable timer: no packet fires for this box opening
+    session_fresh = true     -- next submit is the first of this session -> paste straight away
     return true
 end
 
@@ -275,17 +275,18 @@ end
 --               also sends a re-prompt 0x05C, so 0x036 MUST win over 0x05C.
 --   'correct' = a 0x05C arrived and no 0x036.
 --   'none'    = released with neither -> the 3rd correct word (door opens).
--- First word of a session waits FIRST_PASTE; later words wait NEXT_PASTE -- the
--- box re-opens clear after a correct word and needs ~3s.
+-- The first word's box was already opened by open_menu's wait, so it pastes
+-- straight away. Each later word pastes only after the box RE-opens -- which the
+-- previous correct verdict (0x05C) triggered -- so its settle is keyed off that
+-- event, not an independent clock.
 local function submit(word)
     await.active = true
     await.wrong = false
     await.correct = false
     await.done = false
-    local wait = session_fresh and FIRST_PASTE or NEXT_PASTE
-    session_fresh = false
     set_clipboard(word)
-    nap(wait)                            -- cancellable: let the (re)opened box be ready
+    if not session_fresh then nap(NEXT_PASTE) end
+    session_fresh = false
     if hack.cancel then await.active = false; return 'none' end
     windower.send_command('paste')       -- word -> password box
     coroutine.sleep(PASTE_ENTER)         -- let the text land
