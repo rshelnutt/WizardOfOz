@@ -52,7 +52,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ]]
 
 _addon.name     = 'woz'
-_addon.author   = 'Blace'
+_addon.author   = 'Regatz (Blace)'
 _addon.version  = '1.0.0'
 _addon.commands = {'woz'}
 
@@ -85,7 +85,7 @@ local STATUE_ID    = 0x010971E1
 local STATUE_INDEX = 0x01E1
 local DICT = {'Buxu', 'Deggi', 'Duzu', 'Gadu', 'Haqa', 'Mjuu', 'Mong', 'Ouzi', 'Puqu', 'Xicu'}
 
-local BOX_OPEN      = 2.0     -- the ONE timer: "All right" -> first box (client-side, no packet)
+local BOX_OPEN      = 0.75    -- the ONE timer: "All right" -> first box (client-side, no packet)
 local NEXT_PASTE    = 0.75    -- settle after the 0x05C verdict re-opens the box for the next word
 local PASTE_ENTER   = 0.25    -- after paste, before Enter: let the text land
 local DELAY_BETWEEN = 0.8     -- between sessions (after a wrong word closes the menu)
@@ -106,6 +106,18 @@ local await         = { active = false }  -- per-submit flags: wrong / correct /
 -------------------------------------------------------------------------------
 local function entity_id(data)
     return data:byte(5) + data:byte(6) * 0x100 + data:byte(7) * 0x10000 + data:byte(8) * 0x1000000
+end
+
+-- Read the printable ASCII run starting at byte `off` (used to read the word the
+-- client actually submitted in its 0x060).
+local function ascii_at(data, off)
+    local s = {}
+    for i = off, #data do
+        local b = data:byte(i)
+        if b < 0x20 or b >= 0x7F then break end
+        s[#s + 1] = string.char(b)
+    end
+    return table.concat(s)
 end
 
 local function inject_target()
@@ -257,8 +269,7 @@ local function open_menu()
     if not wait_flag(function() return menu_open end, TIMEOUT) then return false end
     coroutine.sleep(0.3)
     windower.send_command('setkey enter down; wait 0.05; setkey enter up')   -- "All right" (REQUIRED)
-    nap(BOX_OPEN)            -- the one unavoidable timer: no packet fires for this box opening
-    session_fresh = true     -- next submit is the first of this session -> paste straight away
+    session_fresh = true     -- submit() waits for the box (BOX_OPEN, with retry) before pasting
     return true
 end
 
@@ -269,37 +280,46 @@ local function close_and_wait()
     coroutine.sleep(0.3)
 end
 
--- Enter one password: copy -> paste -> Enter, wait for the event to release,
--- then classify everything that came back.
+-- Enter one password: wait the period, paste, Enter, then verify the client
+-- actually submitted our word (its own 0x060). If it didn't (the box wasn't
+-- open), wait and try again -- up to 3 attempts. After 3 misses, press Escape to
+-- clear the box/event and return 'restart' so run() re-handshakes.
+-- On a landed submit, classify the reply:
 --   'wrong'   = a 0x036 arrived (INCORRECT). A wrong word late in the sequence
 --               also sends a re-prompt 0x05C, so 0x036 MUST win over 0x05C.
 --   'correct' = a 0x05C arrived and no 0x036.
 --   'none'    = released with neither -> the 3rd correct word (door opens).
--- The first word's box was already opened by open_menu's wait, so it pastes
--- straight away. Each later word pastes only after the box RE-opens -- which the
--- previous correct verdict (0x05C) triggered -- so its settle is keyed off that
--- event, not an independent clock.
 local function submit(word)
-    await.active = true
-    await.wrong = false
-    await.correct = false
-    await.done = false
-    set_clipboard(word)
-    if not session_fresh then nap(NEXT_PASTE) end
-    session_fresh = false
-    if hack.cancel then await.active = false; return 'none' end
-    windower.send_command('paste')       -- word -> password box
-    coroutine.sleep(PASTE_ENTER)         -- let the text land
-    if hack.cancel then await.active = false; return 'none' end
-    windower.send_command('setkey enter down; wait 0.05; setkey enter up')   -- client submits its own 0x060
-    local t = 0
-    while not await.done and t < TIMEOUT and not hack.cancel do
-        coroutine.sleep(0.1); t = t + 0.1
+    for attempt = 1, 3 do
+        if hack.cancel then return 'none' end
+        await.active = true
+        await.wrong, await.correct, await.done, await.sent = false, false, false, nil
+        set_clipboard(word)
+        nap(session_fresh and BOX_OPEN or NEXT_PASTE)
+        session_fresh = false
+        if hack.cancel then await.active = false; return 'none' end
+        windower.send_command('paste')       -- word -> password box
+        coroutine.sleep(PASTE_ENTER)         -- let the text land
+        windower.send_command('setkey enter down; wait 0.05; setkey enter up')   -- client submits its 0x060
+        -- proof the paste landed: the client sent a 0x060 carrying our word
+        local t = 0
+        while await.sent == nil and t < 1.5 and not hack.cancel do
+            coroutine.sleep(0.1); t = t + 0.1
+        end
+        if await.sent == word then
+            local t2 = 0
+            while not await.done and t2 < TIMEOUT and not hack.cancel do
+                coroutine.sleep(0.1); t2 = t2 + 0.1
+            end
+            await.active = false
+            if await.wrong then return 'wrong'
+            elseif await.correct then return 'correct'
+            else return 'none' end
+        end
+        await.active = false      -- nothing submitted: box wasn't open -> retry
     end
-    await.active = false
-    if await.wrong then return 'wrong'
-    elseif await.correct then return 'correct'
-    else return 'none' end
+    windower.send_command('setkey escape down; wait 0.1; setkey escape up')   -- clear stuck box
+    return 'restart'
 end
 
 local function finish()
@@ -342,13 +362,19 @@ function run()
                 finish()
                 return
             elseif r == 'wrong' then
-                -- a known word no longer advances -> words changed (daily reset).
-                found, found_set, wrong = {}, {}, {}
+                -- This stored word is no longer correct (daily pool changed). Keep
+                -- the words that still replayed correct (slots before it) and drop
+                -- this one plus any after it -- so a wrong 1st word clears 2 & 3,
+                -- a wrong 2nd word keeps the 1st, etc.
+                local kept = {}
+                for k = 1, i - 1 do kept[k] = found[k] end
+                found, found_set, wrong = kept, {}, {}
+                for _, fw in ipairs(found) do found_set[fw] = true end
                 update_display()
                 proceed = false
                 break
             else
-                proceed = false      -- missed a verdict mid-replay; restart the session
+                proceed = false      -- 'restart' (paste failed 3x, escaped) -> keep found, re-enter
                 break
             end
         end
@@ -366,14 +392,14 @@ function run()
                     elseif r == 'wrong' then
                         wrong[w] = true
                         break                    -- the wrong word auto-closed the menu
-                    elseif #found == 2 then       -- r == 'none' on the 3rd word = door open
+                    elseif r == 'none' and #found == 2 then   -- 3rd word landed, no verdict = door
                         add_found(w); update_display()
                         hack.status = 'complete'
                         out(158, 'COMPLETE -- door open: ' .. table.concat(found, ', '))
                         finish()
                         return
                     else
-                        break                    -- no verdict; restart the session
+                        break                    -- 'restart' (3 misses, escaped) or stray -> re-handshake
                     end
                 end
             end
@@ -397,19 +423,6 @@ function run()
     finish()
 end
 
--- Wrap a coroutine body so an unexpected error resets state and reports, rather
--- than leaving the addon stuck "running".
-local function guarded(fn)
-    return function()
-        local ok, err = pcall(fn)
-        if not ok then
-            hack.running, hack.cancel, hack.status = false, false, 'idle'
-            update_display()
-            windower.add_to_chat(123, 'woz: stopped on error -- ' .. tostring(err))
-        end
-    end
-end
-
 local function start_hack()
     if hack.running then return false end
     if not ARMED then out(123, 'injector disabled.'); return false end
@@ -423,8 +436,8 @@ local function start_hack()
     hack.running = true
     hack.status = 'running'
     update_display()
-    coroutine.schedule(guarded(run), 0)
-    coroutine.schedule(function() pcall(animate) end, 0)
+    coroutine.schedule(run, 0)
+    coroutine.schedule(animate, 0)
     return true
 end
 
@@ -443,6 +456,14 @@ windower.register_event('incoming chunk', function(id, data)
         elseif id == 0x052 then
             await.done = true              -- the verdict packets all arrive before this
         end
+    end
+end)
+
+-- The client's own outgoing 0x060 is proof the paste landed in the box. submit()
+-- checks await.sent against the word it tried; mismatch/none = the box wasn't open.
+windower.register_event('outgoing chunk', function(id, data)
+    if await.active and id == 0x060 then
+        await.sent = ascii_at(data, 13)
     end
 end)
 

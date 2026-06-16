@@ -6,12 +6,12 @@ The Brass Statue puzzle asks you to speak **3 of a daily-rotating 10‑word pool
 
 ## Install
 
-1. Clone or download into your Windower addons folder so the path is `Windower4/addons/woz/woz.lua` (the folder **must** be named `woz`):
+1. Clone or download into your Windower addons folder so the path is `Windower4/addons/WizardOfOz/WizardOfOz.lua`:
    ```
    cd Windower4/addons
-   git clone https://github.com/rshelnutt/wizardofoz.git woz
+   git clone https://github.com/rshelnutt/WizardOfOz.git
    ```
-2. In game: `//lua load woz` — or add `lua load woz` to your init script to load it automatically.
+2. In game: `//lua load WizardOfOz` — or add `lua load WizardOfOz` to your init script to load it automatically.
 
 ## Use
 
